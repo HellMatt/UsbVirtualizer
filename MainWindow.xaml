@@ -1,0 +1,191 @@
+<Window x:Class="UsbVirtualizer.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Virtualiseur USB (USB/IP)"
+        Height="790" Width="1140"
+        MinHeight="680" MinWidth="960"
+        Background="#F8FAFC"
+        WindowStartupLocation="CenterScreen">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="250"/>
+        </Grid.RowDefinitions>
+
+        <!-- Barre serveur USB/IP -->
+        <Border Grid.Row="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="75"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <TextBlock Grid.Column="0" Text="Port TCP :" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="#334155"/>
+                <TextBox Grid.Column="1" x:Name="TxtPort" Text="3240" FontFamily="Consolas" VerticalContentAlignment="Center" Padding="6,4" Margin="0,0,14,0"/>
+
+                <TextBlock Grid.Column="2" Text="usbip.exe :" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="#334155"/>
+                <TextBox Grid.Column="3" x:Name="TxtUsbIpPath" Text="usbip.exe" FontFamily="Consolas" VerticalContentAlignment="Center" Padding="6,4" Margin="0,0,6,0"/>
+
+                <Button Grid.Column="4" Content="Parcourir..." Padding="10,4" Margin="0,0,10,0" Click="BtnBrowseUsbIp_Click"/>
+                <Button Grid.Column="5" x:Name="BtnToggleServer" Content="D&#xE9;marrer le serveur" Background="#059669" Foreground="White" FontWeight="SemiBold" Padding="14,6" Margin="0,0,8,0" BorderThickness="0" Click="BtnToggleServer_Click"/>
+                <Button Grid.Column="6" Content="Gestionnaire de p&#xE9;riph." Padding="12,6" Click="BtnOpenDevMgmt_Click"/>
+            </Grid>
+        </Border>
+
+        <!-- Creation de peripherique virtuel -->
+        <Border Grid.Row="1" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+            <StackPanel>
+                <TextBlock Text="Nouveau p&#xE9;riph&#xE9;rique USB virtuel" FontWeight="SemiBold" FontSize="14" Foreground="#0F172A" Margin="0,0,0,10"/>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="90"/>
+                        <ColumnDefinition Width="90"/>
+                        <ColumnDefinition Width="1.0*"/>
+                        <ColumnDefinition Width="1.15*"/>
+                        <ColumnDefinition Width="1.0*"/>
+                        <ColumnDefinition Width="1.85*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="VID (hex)" FontSize="12" Foreground="#475569" Margin="0,0,8,4"/>
+                    <TextBlock Grid.Row="0" Grid.Column="1" Text="PID (hex)" FontSize="12" Foreground="#475569" Margin="0,0,8,4"/>
+                    <TextBlock Grid.Row="0" Grid.Column="2" Text="Fabricant" FontSize="12" Foreground="#475569" Margin="0,0,8,4"/>
+                    <TextBlock Grid.Row="0" Grid.Column="3" Text="Produit" FontSize="12" Foreground="#475569" Margin="0,0,8,4"/>
+                    <TextBlock Grid.Row="0" Grid.Column="4" Text="N&#xB0; de s&#xE9;rie" FontSize="12" Foreground="#475569" Margin="0,0,8,4"/>
+                    <TextBlock Grid.Row="0" Grid.Column="5" Text="Profil USB" FontSize="12" Foreground="#475569" Margin="0,0,0,4"/>
+
+                    <TextBox Grid.Row="1" Grid.Column="0" x:Name="TxtVid" Text="1234" MaxLength="4" FontFamily="Consolas" Padding="6,5" Margin="0,0,8,0"/>
+                    <TextBox Grid.Row="1" Grid.Column="1" x:Name="TxtPid" Text="5678" MaxLength="4" FontFamily="Consolas" Padding="6,5" Margin="0,0,8,0"/>
+                    <TextBox Grid.Row="1" Grid.Column="2" x:Name="TxtManufacturer" Text="VirtualTech" Padding="6,5" Margin="0,0,8,0"/>
+                    <TextBox Grid.Row="1" Grid.Column="3" x:Name="TxtProduct" Text="P&#xE9;riph&#xE9;rique USB Virtuel" Padding="6,5" Margin="0,0,8,0"/>
+                    <TextBox Grid.Row="1" Grid.Column="4" x:Name="TxtSerial" Text="VT-0001" Padding="6,5" Margin="0,0,8,0"/>
+                    <ComboBox Grid.Row="1" Grid.Column="5" x:Name="CmbProfile" DisplayMemberPath="DisplayName" Padding="6,5" SelectionChanged="CmbProfile_SelectionChanged"/>
+                </Grid>
+
+                <Grid Margin="0,10,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel x:Name="PanelFirmware" Grid.Column="0" Orientation="Horizontal" IsEnabled="False" VerticalAlignment="Center" Margin="0,0,20,0">
+                        <TextBlock Text="Firmware :" VerticalAlignment="Center" Margin="0,0,6,0" FontSize="12" Foreground="#475569"/>
+                        <TextBox x:Name="TxtFirmware" Text="1.03.000" Width="90" MaxLength="16" FontFamily="Consolas" Padding="4,3"/>
+                    </StackPanel>
+
+                    <StackPanel x:Name="PanelCustomClass" Grid.Column="1" Orientation="Horizontal" IsEnabled="False" VerticalAlignment="Center">
+                        <TextBlock Text="DevClass :" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12" Foreground="#475569"/>
+                        <TextBox x:Name="TxtDevClass" Text="00" Width="38" MaxLength="2" FontFamily="Consolas" Padding="4,3" Margin="0,0,10,0"/>
+                        <TextBlock Text="IfaceClass :" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12" Foreground="#475569"/>
+                        <TextBox x:Name="TxtIfaceClass" Text="FF" Width="38" MaxLength="2" FontFamily="Consolas" Padding="4,3" Margin="0,0,10,0"/>
+                        <TextBlock Text="SubClass :" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12" Foreground="#475569"/>
+                        <TextBox x:Name="TxtSubClass" Text="00" Width="38" MaxLength="2" FontFamily="Consolas" Padding="4,3" Margin="0,0,10,0"/>
+                        <TextBlock Text="Protocol :" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12" Foreground="#475569"/>
+                        <TextBox x:Name="TxtProtocol" Text="00" Width="38" MaxLength="2" FontFamily="Consolas" Padding="4,3"/>
+                    </StackPanel>
+
+                    <Button Grid.Column="2" Content="+ Ajouter le p&#xE9;riph&#xE9;rique" Background="#2563EB" Foreground="White" FontWeight="SemiBold" Padding="14,6" BorderThickness="0" Click="BtnAddDevice_Click"/>
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <!-- Liste des peripheriques virtuels -->
+        <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="P&#xE9;riph&#xE9;riques virtuels configur&#xE9;s" FontWeight="SemiBold" FontSize="14" Foreground="#0F172A" VerticalAlignment="Center"/>
+                    <Button Grid.Column="1" Content="Attacher dans Windows" Background="#0F766E" Foreground="White" Padding="12,5" Margin="0,0,8,0" BorderThickness="0" Click="BtnAttach_Click"/>
+                    <Button Grid.Column="2" Content="D&#xE9;tacher" Padding="12,5" Margin="0,0,8,0" Click="BtnDetach_Click"/>
+                    <Button Grid.Column="3" Content="Supprimer" Background="#DC2626" Foreground="White" Padding="12,5" BorderThickness="0" Click="BtnRemove_Click"/>
+                </Grid>
+
+                <DataGrid Grid.Row="1" x:Name="GridDevices" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" CanUserAddRows="False" GridLinesVisibility="Horizontal" BorderBrush="#E2E8F0" SelectionChanged="GridDevices_SelectionChanged">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Bus ID" Binding="{Binding BusId}" Width="70"/>
+                        <DataGridTextColumn Header="VID" Binding="{Binding VidHex}" Width="70"/>
+                        <DataGridTextColumn Header="PID" Binding="{Binding PidHex}" Width="70"/>
+                        <DataGridTextColumn Header="Produit" Binding="{Binding Product}" Width="*"/>
+                        <DataGridTextColumn Header="Fabricant" Binding="{Binding Manufacturer}" Width="135"/>
+                        <DataGridTextColumn Header="Profil" Binding="{Binding ProfileLabel}" Width="240"/>
+                        <DataGridTextColumn Header="&#xC9;tat" Binding="{Binding StatusText}" Width="135"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+            </Grid>
+        </Border>
+
+        <!-- Bas : Banc de test Stream Deck + Journal -->
+        <Grid Grid.Row="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="460"/>
+                <ColumnDefinition Width="12"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Column="0" x:Name="PanelStreamDeckTest" IsEnabled="False" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0" x:Name="TxtSdTestTitle" Text="Test Stream Deck" FontWeight="SemiBold" FontSize="12" Foreground="#0F172A"/>
+
+                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,4,0,6">
+                        <TextBlock x:Name="TxtSdBrightness" Text="Lum. : -- %" FontSize="11" Foreground="#475569" Margin="0,0,12,0"/>
+                        <TextBlock x:Name="TxtSdResets" Text="Resets : 0" FontSize="11" Foreground="#475569" Margin="0,0,12,0"/>
+                        <TextBlock x:Name="TxtSdImages" Text="Images : 0" FontSize="11" Foreground="#475569"/>
+                    </StackPanel>
+
+                    <UniformGrid Grid.Row="2" x:Name="GridSdKeys" Rows="3" Columns="5" Margin="0,0,0,4"/>
+
+                    <StackPanel Grid.Row="3" x:Name="PanelExtra" Orientation="Horizontal" Margin="0,2,0,4" Visibility="Collapsed"/>
+
+                    <Grid Grid.Row="4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" x:Name="TxtSdStatus" Text="S&#xE9;lectionnez un Stream Deck" FontSize="11" Foreground="#64748B" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        <Button Grid.Column="1" Content="Clic T0 (250 ms)" FontSize="11" Padding="8,3" Click="BtnTestKey0_Click"/>
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <Border Grid.Column="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Journal USB/IP" FontWeight="SemiBold" FontSize="12" Foreground="#475569" Margin="0,0,0,6"/>
+                    <TextBox Grid.Row="1" x:Name="TxtLog" IsReadOnly="True" FontFamily="Consolas" FontSize="12" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Background="#F1F5F9" BorderThickness="0" Padding="8"/>
+                </Grid>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>

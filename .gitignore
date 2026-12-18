@@ -1,0 +1,9 @@
+## Build & IDE (.NET)
+bin/
+obj/
+publish/
+.vs/
+*.user
+*.suo
+*.nupkg
+*.zip

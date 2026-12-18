@@ -1,0 +1,706 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using UsbVirtualizer.Models;
+
+namespace UsbVirtualizer.UsbIp;
+
+public class UsbIpServer
+{
+    private const ushort UsbIpVersion = 0x0111;
+    private const ushort OpReqImport = 0x8003;
+    private const ushort OpRepImport = 0x0003;
+    private const ushort OpReqDevList = 0x8005;
+    private const ushort OpRepDevList = 0x0005;
+
+    private const uint CmdSubmit = 0x00000001;
+    private const uint CmdUnlink = 0x00000002;
+    private const uint RetSubmit = 0x00000003;
+    private const uint RetUnlink = 0x00000004;
+
+    private const int ErrPipe = -32;       // -EPIPE (STALL)
+    private const int ErrConnReset = -104; // -ECONNRESET
+
+    private readonly ConcurrentDictionary<string, VirtualUsbDevice> _devices = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, AttachedDeviceSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
+
+    private TcpListener? _listener;
+    private CancellationTokenSource? _cts;
+
+    public bool IsRunning => _listener is not null;
+    public int Port { get; private set; } = 3240;
+
+    public event Action<string>? LogMessage;
+    public event Action<VirtualUsbDevice, bool>? DeviceAttachmentChanged;
+    public event Action<VirtualUsbDevice, byte>? BrightnessChanged;
+    public event Action<VirtualUsbDevice>? ResetRequested;
+    public event Action<VirtualUsbDevice, int>? ImageReceived;
+
+    public void RegisterDevice(VirtualUsbDevice device)
+        => _devices[device.BusId] = device;
+
+    public bool TryRemoveDevice(string busId)
+    {
+        if (_sessions.ContainsKey(busId))
+            return false;
+        return _devices.TryRemove(busId, out _);
+    }
+
+    public async Task<bool> SendStreamDeckKeyStateAsync(VirtualUsbDevice dev, int keyIndex, bool pressed)
+    {
+        if (!dev.IsStreamDeck || keyIndex < 0 || keyIndex >= dev.KeyStates.Length)
+            return false;
+
+        dev.KeyStates[keyIndex] = pressed;
+        byte[] report = UsbDescriptors.BuildStreamDeckKeyReport(dev.KeyStates);
+        return await TrySendInputReportAsync(dev.BusId, report);
+    }
+
+    public async Task<bool> TrySendInputReportAsync(string busId, byte[] report)
+    {
+        if (!_sessions.TryGetValue(busId, out AttachedDeviceSession? session))
+            return false;
+
+        if (!session.TryClaimUrbOrBufferReport(report, out uint seqnum, out uint maxLength))
+            return true; // mis en tampon pour le prochain URB EP1 IN
+
+        try
+        {
+            await SendRetSubmitAsync(session, seqnum, 1, maxLength, 0, report, session.Token);
+            return true;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException or SocketException)
+        {
+            return false;
+        }
+    }
+
+    public void Start(int port)
+    {
+        if (IsRunning) return;
+
+        Port = port;
+        _cts = new CancellationTokenSource();
+        _listener = new TcpListener(IPAddress.Loopback, port);
+        _listener.Start();
+
+        Log($"Serveur USB/IP dÃ©marrÃ© sur 127.0.0.1:{port}");
+        _ = AcceptLoopAsync(_listener, _cts.Token);
+    }
+
+    public void Stop()
+    {
+        if (!IsRunning) return;
+
+        try { _cts?.Cancel(); } catch { }
+        try { _listener?.Stop(); } catch { }
+
+        _listener = null;
+        _cts?.Dispose();
+        _cts = null;
+
+        Log("Serveur USB/IP arrÃªtÃ©.");
+    }
+
+    private static bool IsHidProfile(UsbDeviceProfile profile)
+        => profile is UsbDeviceProfile.HidGeneric or UsbDeviceProfile.StreamDeckOriginal;
+
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                TcpClient client = await listener.AcceptTcpClientAsync(ct);
+                _ = Task.Run(() => HandleClientAsync(client, ct), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Log($"Erreur accept TCP : {ex.Message}");
+            }
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
+    {
+        using (client)
+        {
+            client.NoDelay = true;
+            using NetworkStream stream = client.GetStream();
+
+            byte[] opHeader = new byte[8];
+            if (!await ReadExactOrNullAsync(stream, opHeader, ct))
+                return;
+
+            ushort version = BinaryPrimitives.ReadUInt16BigEndian(opHeader.AsSpan(0, 2));
+            ushort code = BinaryPrimitives.ReadUInt16BigEndian(opHeader.AsSpan(2, 2));
+
+            if (code == OpReqDevList)
+            {
+                await HandleDevListAsync(stream, ct);
+            }
+            else if (code == OpReqImport)
+            {
+                await HandleImportAsync(stream, version, ct);
+            }
+            else
+            {
+                Log($"Commande USB/IP inconnue : 0x{code:X4} (version 0x{version:X4})");
+            }
+        }
+    }
+
+    private async Task HandleDevListAsync(NetworkStream stream, CancellationToken ct)
+    {
+        VirtualUsbDevice[] list = _devices.Values.OrderBy(d => d.DevNum).ToArray();
+        byte[] reply = new byte[12 + (list.Length * 316)];
+
+        BinaryPrimitives.WriteUInt16BigEndian(reply.AsSpan(0, 2), UsbIpVersion);
+        BinaryPrimitives.WriteUInt16BigEndian(reply.AsSpan(2, 2), OpRepDevList);
+        BinaryPrimitives.WriteUInt32BigEndian(reply.AsSpan(4, 4), 0);
+        BinaryPrimitives.WriteUInt32BigEndian(reply.AsSpan(8, 4), (uint)list.Length);
+
+        int offset = 12;
+        foreach (VirtualUsbDevice dev in list)
+        {
+            WriteUsbDeviceStruct(reply.AsSpan(offset, 316), dev, includeInterfaces: true);
+            offset += 316;
+        }
+
+        await stream.WriteAsync(reply, ct);
+        Log($"OP_REQ_DEVLIST -> {list.Length} pÃ©riphÃ©rique(s) annoncÃ©(s).");
+    }
+
+    private async Task HandleImportAsync(NetworkStream stream, ushort version, CancellationToken ct)
+    {
+        byte[] busIdBytes = new byte[32];
+        if (!await ReadExactOrNullAsync(stream, busIdBytes, ct))
+            return;
+
+        int nullIdx = Array.IndexOf(busIdBytes, (byte)0);
+        string busId = Encoding.ASCII.GetString(busIdBytes, 0, nullIdx >= 0 ? nullIdx : busIdBytes.Length).Trim();
+
+        if (!_devices.TryGetValue(busId, out VirtualUsbDevice? dev))
+        {
+            await SendImportErrorAsync(stream, ct);
+            Log($"OP_REQ_IMPORT refusÃ© pour '{busId}' (introuvable).");
+            return;
+        }
+
+        using CancellationTokenSource sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        AttachedDeviceSession session = new(stream, dev, sessionCts.Token);
+
+        if (!_sessions.TryAdd(busId, session))
+        {
+            await SendImportErrorAsync(stream, ct);
+            Log($"OP_REQ_IMPORT refusÃ© pour '{busId}' (dÃ©jÃ  attachÃ©).");
+            return;
+        }
+
+        try
+        {
+            byte[] okReply = new byte[8 + 312];
+            BinaryPrimitives.WriteUInt16BigEndian(okReply.AsSpan(0, 2), UsbIpVersion);
+            BinaryPrimitives.WriteUInt16BigEndian(okReply.AsSpan(2, 2), OpRepImport);
+            BinaryPrimitives.WriteUInt32BigEndian(okReply.AsSpan(4, 4), 0);
+            WriteUsbDeviceStruct(okReply.AsSpan(8, 312), dev, includeInterfaces: false);
+            await stream.WriteAsync(okReply, session.Token);
+
+            dev.CurrentConfiguration = 0;
+            Log($"OP_REQ_IMPORT acceptÃ© : {dev.BusId} [VID:{dev.VidHex} PID:{dev.PidHex}] (client v0x{version:X4})");
+            DeviceAttachmentChanged?.Invoke(dev, true);
+
+            await HandleUrbLoopAsync(session);
+        }
+        finally
+        {
+            session.MarkClosed();
+            try { sessionCts.Cancel(); } catch { }
+            _sessions.TryRemove(busId, out _);
+            DeviceAttachmentChanged?.Invoke(dev, false);
+            Log($"PÃ©riphÃ©rique dÃ©tachÃ© : {dev.BusId} [VID:{dev.VidHex} PID:{dev.PidHex}]");
+        }
+    }
+
+    private static async Task SendImportErrorAsync(NetworkStream stream, CancellationToken ct)
+    {
+        byte[] errReply = new byte[8];
+        BinaryPrimitives.WriteUInt16BigEndian(errReply.AsSpan(0, 2), UsbIpVersion);
+        BinaryPrimitives.WriteUInt16BigEndian(errReply.AsSpan(2, 2), OpRepImport);
+        BinaryPrimitives.WriteUInt32BigEndian(errReply.AsSpan(4, 4), 1);
+        await stream.WriteAsync(errReply, ct);
+    }
+
+    private async Task HandleUrbLoopAsync(AttachedDeviceSession session)
+    {
+        VirtualUsbDevice dev = session.Device;
+        NetworkStream stream = session.Stream;
+        CancellationToken ct = session.Token;
+        byte[] header = new byte[48];
+
+        while (!ct.IsCancellationRequested)
+        {
+            if (!await ReadExactOrNullAsync(stream, header, ct))
+                break;
+
+            uint command = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(0, 4));
+            uint seqnum = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4, 4));
+
+            if (command == CmdSubmit)
+            {
+                uint direction = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(12, 4)); // 0=OUT, 1=IN
+                uint ep = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(16, 4));
+                uint transferLength = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(24, 4));
+                uint numPackets = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(32, 4));
+                byte[] setup = header.AsSpan(40, 8).ToArray();
+
+                if (transferLength > 1024 * 1024)
+                {
+                    Log($"Transfert trop grand ignorÃ© ({transferLength} octets).");
+                    break;
+                }
+
+                byte[] outBuffer = Array.Empty<byte>();
+                if (direction == 0 && transferLength > 0)
+                {
+                    outBuffer = new byte[transferLength];
+                    if (!await ReadExactOrNullAsync(stream, outBuffer, ct))
+                        break;
+                }
+
+                if (numPackets > 0 && numPackets != 0xFFFFFFFF && numPackets <= 1024)
+                {
+                    byte[] isoSkip = new byte[numPackets * 16];
+                    if (!await ReadExactOrNullAsync(stream, isoSkip, ct))
+                        break;
+                }
+
+                if (ep == 0)
+                {
+                    (int status, byte[]? data) = HandleControlTransfer(dev, direction, setup, outBuffer);
+                    await SendRetSubmitAsync(session, seqnum, direction, transferLength, status, data, ct);
+                }
+                else if (ep == 1 && direction == 1 && IsHidProfile(dev.Profile))
+                {
+                    if (session.EnqueueInUrbOrTakeBufferedReport(seqnum, transferLength, out byte[]? pendingReport))
+                    {
+                        await SendRetSubmitAsync(session, seqnum, 1, transferLength, 0, pendingReport, ct);
+                    }
+                }
+                else if (ep == 2 && direction == 0 && dev.IsStreamDeck)
+                {
+                    HandleStreamDeckOutputReport(dev, outBuffer);
+                    await SendRetSubmitAsync(session, seqnum, 0, transferLength, 0, null, ct);
+                }
+                else
+                {
+                    await SendRetSubmitAsync(session, seqnum, direction, transferLength, ErrPipe, null, ct);
+                }
+            }
+            else if (command == CmdUnlink)
+            {
+                uint unlinkSeqnum = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(20, 4));
+                int unlinkStatus = session.TryCancelPendingInUrb(unlinkSeqnum) ? ErrConnReset : 0;
+                await SendRetUnlinkAsync(session, seqnum, unlinkStatus, ct);
+            }
+            else
+            {
+                Log($"Commande URB inconnue : 0x{command:X8}");
+                break;
+            }
+        }
+    }
+
+    private (int Status, byte[]? Data) HandleControlTransfer(
+    VirtualUsbDevice dev, uint direction, byte[] setup, byte[] outBuffer)
+	{
+		byte bmRequestType = setup[0];
+		byte bRequest = setup[1];
+		ushort wValue = BinaryPrimitives.ReadUInt16LittleEndian(setup.AsSpan(2, 2));
+		ushort wIndex = BinaryPrimitives.ReadUInt16LittleEndian(setup.AsSpan(4, 2));
+		ushort wLength = BinaryPrimitives.ReadUInt16LittleEndian(setup.AsSpan(6, 2));
+		int reqType = bmRequestType & 0x60;
+
+		// Requêtes USB standard (0x00)
+		if (reqType == 0x00)
+		{
+			switch (bRequest)
+			{
+				case 0x00: // GET_STATUS
+					return (0, [0x00, 0x00]);
+
+				case 0x01: // CLEAR_FEATURE
+				case 0x03: // SET_FEATURE
+				case 0x05: // SET_ADDRESS
+					return (0, null);
+
+				case 0x06: // GET_DESCRIPTOR
+				{
+					byte descType = (byte)(wValue >> 8);
+					byte descIndex = (byte)(wValue & 0xFF);
+
+					switch (descType)
+					{
+						case 0x01: // DEVICE
+							Log($"[{dev.BusId}] GET_DESCRIPTOR Device -> VID:{dev.VidHex} PID:{dev.PidHex}");
+							return (0, UsbDescriptors.BuildDeviceDescriptor(dev));
+
+						case 0x02: // CONFIGURATION
+							Log($"[{dev.BusId}] GET_DESCRIPTOR Configuration (wLen={wLength})");
+							return (0, UsbDescriptors.BuildConfigurationDescriptor(dev));
+
+						case 0x03: // STRING
+						{
+							byte[]? strDesc = UsbDescriptors.BuildStringDescriptor(descIndex, dev);
+							if (strDesc is not null)
+							{
+								Log($"[{dev.BusId}] GET_DESCRIPTOR String[{descIndex}] (wLen={wLength})");
+								return (0, strDesc);
+							}
+							Log($"[{dev.BusId}] GET_DESCRIPTOR String[{descIndex}] inexistant -> STALL");
+							return (ErrPipe, null);
+						}
+
+						case 0x21 when IsHidProfile(dev.Profile): // HID
+							return (0, UsbDescriptors.BuildHidDescriptor(
+								(ushort)UsbDescriptors.GetReportDescriptor(dev.Profile).Length));
+
+						case 0x22 when IsHidProfile(dev.Profile): // HID REPORT
+							Log($"[{dev.BusId}] GET_DESCRIPTOR HID Report ({dev.ProfileLabel})");
+							return (0, UsbDescriptors.GetReportDescriptor(dev.Profile));
+
+						default:
+							Log($"[{dev.BusId}] GET_DESCRIPTOR non géré (type=0x{descType:X2}, idx=0x{descIndex:X2}, wLen={wLength}) -> STALL");
+							return (ErrPipe, null);
+					}
+				}
+
+				case 0x08: // GET_CONFIGURATION
+					return (0, [dev.CurrentConfiguration]);
+
+				case 0x09: // SET_CONFIGURATION
+					dev.CurrentConfiguration = (byte)(wValue & 0xFF);
+					Log($"[{dev.BusId}] SET_CONFIGURATION = {dev.CurrentConfiguration}");
+					return (0, null);
+
+				case 0x0A: // GET_INTERFACE
+					return (0, [0x00]);
+
+				case 0x0B: // SET_INTERFACE
+					return (0, null);
+			}
+		}
+		// Requêtes de classe HID (0x20)
+		else if (reqType == 0x20 && IsHidProfile(dev.Profile))
+		{
+			byte reportType = (byte)(wValue >> 8); // 1=Input, 2=Output, 3=Feature
+			byte reportId = (byte)(wValue & 0xFF);
+
+			switch (bRequest)
+			{
+				case 0x01: // GET_REPORT
+					if (dev.IsStreamDeck)
+					{
+						if (reportType == 1 && reportId == 0x01)
+							return (0, UsbDescriptors.BuildStreamDeckKeyReport(dev.KeyStates));
+
+						if (reportType == 3)
+						{
+							byte[]? resp = reportId switch
+							{
+								0x03 => UsbDescriptors.BuildStreamDeckSerialReport(dev.SerialNumber),
+								0x04 => UsbDescriptors.BuildStreamDeckFirmwareReport(dev.FirmwareVersion),
+								0x05 => UsbDescriptors.BuildStreamDeckBrightnessReport(dev.Brightness),
+								0x0B => UsbDescriptors.BuildStreamDeckResetReport(),
+								_ => null
+							};
+
+							if (resp is not null)
+							{
+								Log($"[{dev.BusId}] GET_REPORT Feature 0x{reportId:X2} (wLen={wLength}) -> {FormatHex(resp)}");
+								return (0, resp);
+							}
+						}
+
+						Log($"[{dev.BusId}] GET_REPORT non géré (bmReq=0x{bmRequestType:X2}, type={reportType}, id=0x{reportId:X2}, wIdx={wIndex}, wLen={wLength}) -> STALL");
+						return (ErrPipe, null);
+					}
+					return (0, new byte[Math.Min(Math.Max((int)wLength, 1), 8)]);
+
+				case 0x09: // SET_REPORT
+					if (dev.IsStreamDeck)
+					{
+						Log($"[{dev.BusId}] SET_REPORT (type={reportType}, id=0x{reportId:X2}, wIdx={wIndex}, wLen={wLength}) <- {FormatHex(outBuffer)}");
+						HandleStreamDeckSetReport(dev, reportType, reportId, outBuffer);
+					}
+					return (0, null);
+
+				case 0x0A: // SET_IDLE
+				case 0x0B: // SET_PROTOCOL
+					return (0, null);
+
+				case 0x02: // GET_IDLE
+				case 0x03: // GET_PROTOCOL
+					return (0, [0x00]);
+			}
+		}
+
+		_ = direction;
+		Log($"[{dev.BusId}] Requête contrôle non gérée : bmReq=0x{bmRequestType:X2}, bReq=0x{bRequest:X2}, wVal=0x{wValue:X4}, wIdx=0x{wIndex:X4}, wLen={wLength}, out={FormatHex(outBuffer)}");
+		return (ErrPipe, null);
+	}
+
+	private static string FormatHex(byte[]? data, int maxBytes = 20)
+	{
+		if (data is null || data.Length == 0)
+			return "(vide)";
+		int len = Math.Min(data.Length, maxBytes);
+		string hex = Convert.ToHexString(data.AsSpan(0, len));
+		return data.Length > maxBytes ? $"{hex}... ({data.Length} octets)" : hex;
+	}
+
+    private void HandleStreamDeckSetReport(VirtualUsbDevice dev, byte reportType, byte reportId, byte[] data)
+    {
+        if (reportType == 2 || (data.Length > 0 && data[0] == 0x02))
+        {
+            HandleStreamDeckOutputReport(dev, data);
+            return;
+        }
+
+        byte effectiveId = reportId != 0 ? reportId : (data.Length > 0 ? data[0] : (byte)0);
+
+        if (effectiveId == 0x05 && data.Length >= 6 &&
+            data[1] == 0x55 && data[2] == 0xAA && data[3] == 0xD1 && data[4] == 0x01)
+        {
+            byte brightness = Math.Clamp(data[5], (byte)0, (byte)100);
+            dev.Brightness = brightness;
+            Log($"[{dev.BusId}] LuminositÃ© dÃ©finie Ã  {brightness} %");
+            BrightnessChanged?.Invoke(dev, brightness);
+        }
+        else if (effectiveId == 0x0B && data.Length >= 2 && data[1] == 0x63)
+        {
+            dev.ResetCount++;
+            Log($"[{dev.BusId}] Reset Stream Deck demandÃ© (0x0B 0x63)");
+            ResetRequested?.Invoke(dev);
+        }
+        else
+        {
+            Log($"[{dev.BusId}] SET_REPORT (type={reportType}, id=0x{effectiveId:X2}, {data.Length} octets)");
+        }
+    }
+
+    private void HandleStreamDeckOutputReport(VirtualUsbDevice dev, byte[] data)
+    {
+        if (data.Length >= 6 && data[0] == 0x02 && data[1] == 0x01)
+        {
+            byte page = data[2];
+            bool isLast = data[4] != 0;
+            int keyIndex = data[5] - 1;
+            if (isLast)
+            {
+                dev.ImageCount++;
+                Log($"[{dev.BusId}] Image BMP reÃ§ue pour touche T{keyIndex} (page {page}, {data.Length} octets).");
+                ImageReceived?.Invoke(dev, keyIndex);
+            }
+        }
+    }
+
+    private static void WriteUsbDeviceStruct(Span<byte> dest, VirtualUsbDevice dev, bool includeInterfaces)
+    {
+        dest.Clear();
+
+        byte[] pathBytes = Encoding.ASCII.GetBytes(dev.Path);
+        pathBytes.AsSpan(0, Math.Min(pathBytes.Length, 255)).CopyTo(dest[..256]);
+
+        byte[] busIdBytes = Encoding.ASCII.GetBytes(dev.BusId);
+        busIdBytes.AsSpan(0, Math.Min(busIdBytes.Length, 31)).CopyTo(dest.Slice(256, 32));
+
+        BinaryPrimitives.WriteUInt32BigEndian(dest.Slice(288, 4), dev.BusNum);
+        BinaryPrimitives.WriteUInt32BigEndian(dest.Slice(292, 4), dev.DevNum);
+        BinaryPrimitives.WriteUInt32BigEndian(dest.Slice(296, 4), 2); // USB_SPEED_FULL (12 Mbps)
+
+        BinaryPrimitives.WriteUInt16BigEndian(dest.Slice(300, 2), dev.VendorId);
+        BinaryPrimitives.WriteUInt16BigEndian(dest.Slice(302, 2), dev.ProductId);
+        BinaryPrimitives.WriteUInt16BigEndian(dest.Slice(304, 2), 0x0100);
+
+        dest[306] = dev.DeviceClass;
+        dest[307] = dev.DeviceSubClass;
+        dest[308] = dev.DeviceProtocol;
+        dest[309] = 1;
+        dest[310] = 1;
+        dest[311] = 1;
+
+        if (includeInterfaces)
+        {
+            dest[312] = dev.InterfaceClass;
+            dest[313] = dev.InterfaceSubClass;
+            dest[314] = dev.InterfaceProtocol;
+            dest[315] = 0;
+        }
+    }
+
+    private static async Task SendRetSubmitAsync(
+        AttachedDeviceSession session,
+        uint seqnum,
+        uint direction,
+        uint transferLength,
+        int status,
+        byte[]? data,
+        CancellationToken ct)
+    {
+        byte[] header = new byte[48];
+        int actualLength = 0;
+
+        if (status == 0)
+        {
+            actualLength = direction == 1
+                ? Math.Min(data?.Length ?? 0, (int)transferLength)
+                : (int)transferLength;
+        }
+
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(0, 4), RetSubmit);
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4, 4), seqnum);
+        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(20, 4), status);
+        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(24, 4), actualLength);
+
+        await session.WriteLock.WaitAsync(ct);
+        try
+        {
+            await session.Stream.WriteAsync(header, ct);
+            if (direction == 1 && actualLength > 0 && data is not null)
+                await session.Stream.WriteAsync(data.AsMemory(0, actualLength), ct);
+        }
+        finally
+        {
+            session.WriteLock.Release();
+        }
+    }
+
+    private static async Task SendRetUnlinkAsync(
+        AttachedDeviceSession session,
+        uint seqnum,
+        int status,
+        CancellationToken ct)
+    {
+        byte[] header = new byte[48];
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(0, 4), RetUnlink);
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4, 4), seqnum);
+        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(20, 4), status);
+
+        await session.WriteLock.WaitAsync(ct);
+        try
+        {
+            await session.Stream.WriteAsync(header, ct);
+        }
+        finally
+        {
+            session.WriteLock.Release();
+        }
+    }
+
+    private static async Task<bool> ReadExactOrNullAsync(NetworkStream stream, byte[] buffer, CancellationToken ct)
+    {
+        int total = 0;
+        while (total < buffer.Length)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(total), ct);
+            if (read == 0)
+                return false;
+            total += read;
+        }
+        return true;
+    }
+
+    private void Log(string message) => LogMessage?.Invoke(message);
+
+    private sealed class AttachedDeviceSession(NetworkStream stream, VirtualUsbDevice device, CancellationToken token)
+    {
+        public NetworkStream Stream { get; } = stream;
+        public VirtualUsbDevice Device { get; } = device;
+        public CancellationToken Token { get; } = token;
+        public SemaphoreSlim WriteLock { get; } = new(1, 1);
+
+        private readonly object _stateLock = new();
+        private readonly Queue<(uint Seqnum, uint MaxLength)> _pendingInQueue = new();
+        private readonly HashSet<uint> _pendingInSet = new();
+        private readonly Queue<byte[]> _bufferedReports = new();
+        private bool _closed;
+
+        public bool EnqueueInUrbOrTakeBufferedReport(uint seqnum, uint maxLength, out byte[]? report)
+        {
+            lock (_stateLock)
+            {
+                if (_bufferedReports.Count > 0)
+                {
+                    report = _bufferedReports.Dequeue();
+                    return true;
+                }
+
+                if (!_closed)
+                {
+                    _pendingInQueue.Enqueue((seqnum, maxLength));
+                    _pendingInSet.Add(seqnum);
+                }
+
+                report = null;
+                return false;
+            }
+        }
+
+        public bool TryClaimUrbOrBufferReport(byte[] report, out uint seqnum, out uint maxLength)
+        {
+            lock (_stateLock)
+            {
+                while (_pendingInQueue.Count > 0)
+                {
+                    var item = _pendingInQueue.Dequeue();
+                    if (_pendingInSet.Remove(item.Seqnum))
+                    {
+                        seqnum = item.Seqnum;
+                        maxLength = item.MaxLength;
+                        return true;
+                    }
+                }
+
+                if (!_closed)
+                {
+                    if (_bufferedReports.Count >= 32)
+                        _bufferedReports.Dequeue();
+                    _bufferedReports.Enqueue(report);
+                }
+
+                seqnum = 0;
+                maxLength = 0;
+                return false;
+            }
+        }
+
+        public bool TryCancelPendingInUrb(uint seqnum)
+        {
+            lock (_stateLock)
+                return _pendingInSet.Remove(seqnum);
+        }
+
+        public void MarkClosed()
+        {
+            lock (_stateLock)
+            {
+                _closed = true;
+                _pendingInQueue.Clear();
+                _pendingInSet.Clear();
+                _bufferedReports.Clear();
+            }
+        }
+    }
+}
